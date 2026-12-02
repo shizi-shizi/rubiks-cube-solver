@@ -318,7 +318,7 @@ export function initTables() {
 // inside the moves left. With `first` it stops at its first solution; otherwise
 // it keeps searching for shorter ones until `nodes` are spent. The search counts
 // nodes, never the clock, so it is deterministic. Returns {moves, nodes}.
-export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } = {}) {
+export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, shift = 0, rev = false } = {}) {
   initTables();
   const flip0 = COORD.flip.get(cube), twist0 = COORD.twist.get(cube);
   const frtobr0 = COORD.FRtoBR.get(cube), slice0 = (frtobr0 / 24) | 0;
@@ -337,8 +337,9 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
     if (togo === 0) return dist2(urtodf, urftodlf, frtobr, parity) === 0;
     if (dist2(urtodf, urftodlf, frtobr, parity) > togo) return false;
     const next = NEXT2[last];
-    for (let k = 0; k < next.length; k++) {
-      const m = next[k];
+    for (let kk = 0; kk < next.length; kk++) {
+      const k = rev ? next.length - 1 - kk : kk;
+      const m = next[(k + shift) % next.length];
       path[depth] = m;
       if (phase2(depth + 1, togo - 1, T.URtoDF[urtodf * 18 + m], T.URFtoDLF[urftodlf * 18 + m], T.FRtoBR[frtobr * 18 + m], PARITY_MOVE[parity][m], (m / 3) | 0)) return true;
       if (stop) return false;
@@ -374,8 +375,9 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
     }
     if (dist1(flip, twist, slice) > togo) return;
     const next = NEXT1[last];
-    for (let k = 0; k < next.length; k++) {
-      const m = next[k];
+    for (let kk = 0; kk < next.length; kk++) {
+      const k = rev ? next.length - 1 - kk : kk;
+      const m = next[(k + shift) % next.length];
       path[depth] = m;
       phase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0, (m / 3) | 0);
       if (stop) return;
@@ -426,12 +428,12 @@ function rotation(R) {
 }
 // Rotate so B is up (tip forward) and so R is up (tip right); with the identity
 // these are the three orientations tried.
-const ROTATIONS = [
+export const ROTATIONS = [
   { name: 'orig', R: null },
   { name: 'Rx', R: (x, y, z) => [x, -z, y] },
   { name: 'Rz', R: (x, y, z) => [-y, x, z] },
 ];
-function rotateCube(facelets, rot) {
+export function rotateCube(facelets, rot) {
   const { perm, faceMap } = rotation(rot.R);
   const relabel = {};
   for (const [nf, oface] of Object.entries(faceMap)) relabel[FACES[oface]] = FACES[nf];
@@ -439,11 +441,11 @@ function rotateCube(facelets, rot) {
   for (let k = 0; k < 54; k++) out[perm[k]] = relabel[facelets[k]];
   return { cube: Cube.fromFacelets(out.join('')), faceMap };
 }
-const invertMoves = (moves) => moves.slice().reverse().map((m) => { const f = (m / 3) | 0, p = m % 3; return f * 3 + (p === 0 ? 2 : p === 2 ? 0 : 1); });
+export const invertMoves = (moves) => moves.slice().reverse().map((m) => { const f = (m / 3) | 0, p = m % 3; return f * 3 + (p === 0 ? 2 : p === 2 ? 0 : 1); });
 
 // Try to shorten a solution: any window of w moves whose net effect a shorter
 // sequence also has is replaced by that shorter sequence (found with the solver).
-function shorten(moves, cube) {
+export function shorten(moves, cube) {
   let M = moves.slice();
   for (const w of [6, 5, 4]) {
     let changed = true;
@@ -460,10 +462,12 @@ function shorten(moves, cube) {
 }
 
 // ------------------------------------------------------------------ best solve
-const NODES_PER_VARIANT = 3000000;
+export const NODES_PER_VARIANT = 3000000;
 export function solveBest(cube, facelets) {
   initTables();
+  // Phase A: v1 fast pass — 6 variants (3 orientations x direct/inverse) x 3,000,000 nodes.
   let best = null;
+  const variants = [];
   for (const rot of ROTATIONS) {
     let target, mapBack;
     if (!rot.R) { target = cube; mapBack = (m) => m; }
@@ -473,7 +477,8 @@ export function solveBest(cube, facelets) {
     }
     for (const inv of [false, true]) {
       const tc = inv ? target.inverse() : target;
-      const r = solve(tc, { maxLength: 22, nodes: NODES_PER_VARIANT });
+      variants.push({ tc, mapBack, inv });
+      const r = solve(tc, { maxLength: 22, nodes: 3000000 });
       if (r.moves) {
         let cand = mapBack(r.moves);
         if (inv) cand = invertMoves(cand);
@@ -482,11 +487,152 @@ export function solveBest(cube, facelets) {
     }
   }
   if (!best) {
-    // Fallback, so a cube always gets a valid answer: the first 22-move solution.
     const r = solve(cube, { maxLength: 22, first: true });
     best = r.moves ?? [];
   }
+  // Phase B: heuristic-ordered deep search, only on the worst cubes, where the
+  // extra nodes actually buy shorter solutions (verified on practice + fresh sets).
+  // Length >= 20: ordered search, 3,000,000 nodes per variant.
+  // Length == 19: ordered search, 1,000,000 nodes per variant.
+  if (best.length >= 20) {
+    for (const v of variants) {
+      const r = solveOrdered(v.tc, { maxLength: 22, nodes: 3000000 });
+      if (r.moves) {
+        let cand = v.mapBack(r.moves);
+        if (v.inv) cand = invertMoves(cand);
+        if (cand.length < best.length) best = cand;
+      }
+    }
+  } else if (false && best.length === 19) {  // Phase C disabled in v2-trimmed: buys little, costs ~10 s
+    for (const v of variants) {
+      const r = solveOrdered(v.tc, { maxLength: 22, nodes: 1000000 });
+      if (r.moves) {
+        let cand = v.mapBack(r.moves);
+        if (v.inv) cand = invertMoves(cand);
+        if (cand.length < best.length) best = cand;
+      }
+    }
+  }
   return shorten(best, cube);
+}
+
+// Helpers for the dist-ordered search (same tables as solve()).
+const N_SLICE_O = 495, N_SLICE2_O = 24;
+const cornerParityO = (cube) => {
+  let s = 0;
+  for (let i = 7; i >= 1; i--) for (let j = i - 1; j >= 0; j--) if (cube.cp[j] > cube.cp[i]) s++;
+  return s % 2;
+};
+const dist1O = (flip, twist, slice) => Math.max(T.sliceFlip[N_SLICE_O * flip + slice], T.sliceTwist[N_SLICE_O * twist + slice]);
+const dist2O = (urtodf, urftodlf, frtobr, parity) =>
+  Math.max(T.sliceURtoDFParity[(N_SLICE2_O * urtodf + frtobr) * 2 + parity], T.sliceURFtoDLFParity[(N_SLICE2_O * urftodlf + frtobr) * 2 + parity]);
+
+export function solveOrdered(cube, { maxLength = 22, nodes = Infinity, first = false } = {}) {
+  initTables();
+  const flip0 = COORD.flip.get(cube), twist0 = COORD.twist.get(cube);
+  const frtobr0 = COORD.FRtoBR.get(cube), slice0 = (frtobr0 / 24) | 0;
+  const parity0 = cornerParityO(cube);
+  const urftodlf0 = COORD.URFtoDLF.get(cube), urtoul0 = COORD.URtoUL.get(cube), ubtodf0 = COORD.UBtoDF.get(cube);
+  const path = new Int8Array(64);
+  let best = null, bestLen = maxLength + 1, spent = 0, stop = false;
+
+  // per-depth scratch: 64 depths x 18 children
+  const kd = new Int32Array(64 * 18);   // key = dist*32 + move (for sorting)
+  const km = new Int32Array(64 * 18);
+  const k1 = new Int32Array(64 * 18), k2 = new Int32Array(64 * 18), k3 = new Int32Array(64 * 18), k4 = new Int32Array(64 * 18);
+  const idx = new Int32Array(64 * 18);
+
+  // insertion sort idx[0..n) by kd[base+i]
+  function sortKids(base, n) {
+    for (let i = 0; i < n; i++) idx[base + i] = i;
+    for (let i = 1; i < n; i++) {
+      const t = idx[base + i], tk = kd[base + t];
+      let j = i - 1;
+      while (j >= 0 && kd[base + idx[base + j]] > tk) { idx[base + j + 1] = idx[base + j]; j--; }
+      idx[base + j + 1] = t;
+    }
+  }
+
+  function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last, d) {
+    if (++spent > nodes) { stop = true; return false; }
+    if (togo === 0) return d === 0;
+    if (d > togo) return false;
+    const next = NEXT2[last];
+    const base = depth * 18;
+    let n = 0;
+    for (let k = 0; k < next.length; k++) {
+      const m = next[k];
+      const u2 = T.URtoDF[urtodf * 18 + m], c2 = T.URFtoDLF[urftodlf * 18 + m];
+      const f2 = T.FRtoBR[frtobr * 18 + m], p2 = PARITY_MOVE[parity][m];
+      const d2 = dist2O(u2, c2, f2, p2);
+      if (d2 <= togo - 1) {
+        kd[base + n] = d2 * 32 + m; km[base + n] = m;
+        k1[base + n] = u2; k2[base + n] = c2; k3[base + n] = f2; k4[base + n] = p2;
+        n++;
+      }
+    }
+    sortKids(base, n);
+    for (let ii = 0; ii < n; ii++) {
+      const i = base + idx[base + ii];
+      path[depth] = km[i];
+      if (phase2(depth + 1, togo - 1, k1[i], k2[i], k3[i], k4[i], (km[i] / 3) | 0, (kd[i] / 32) | 0)) return true;
+      if (stop) return false;
+    }
+    return false;
+  }
+
+  function startPhase2(d1) {
+    let urftodlf = urftodlf0, frtobr = frtobr0, parity = parity0, urtoul = urtoul0, ubtodf = ubtodf0;
+    for (let i = 0; i < d1; i++) {
+      const m = path[i];
+      urftodlf = T.URFtoDLF[urftodlf * 18 + m]; frtobr = T.FRtoBR[frtobr * 18 + m];
+      parity = PARITY_MOVE[parity][m]; urtoul = T.URtoUL[urtoul * 18 + m]; ubtodf = T.UBtoDF[ubtodf * 18 + m];
+    }
+    const urtodf = T.merge[urtoul * 336 + ubtodf];
+    const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
+    const d2min = dist2O(urtodf, urftodlf, frtobr, parity);
+    for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
+      if (phase2(d1, d2, urtodf, urftodlf, frtobr, parity, last, d2min)) {
+        best = Array.from(path.subarray(0, d1 + d2)); bestLen = d1 + d2;
+        if (first) stop = true;
+        return;
+      }
+      if (stop) return;
+    }
+  }
+
+  function phase1(depth, togo, flip, twist, slice, last, d) {
+    if (++spent > nodes) { stop = true; return; }
+    if (togo === 0) {
+      if (d === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
+      return;
+    }
+    if (d > togo) return;
+    const next = NEXT1[last];
+    const base = depth * 18;
+    let n = 0;
+    for (let k = 0; k < next.length; k++) {
+      const m = next[k];
+      const f2 = T.flip[flip * 18 + m], t2 = T.twist[twist * 18 + m];
+      const s2 = (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0;
+      const d2 = dist1O(f2, t2, s2);
+      if (d2 <= togo - 1) {
+        kd[base + n] = d2 * 32 + m; km[base + n] = m;
+        k1[base + n] = f2; k2[base + n] = t2; k3[base + n] = s2;
+        n++;
+      }
+    }
+    sortKids(base, n);
+    for (let ii = 0; ii < n; ii++) {
+      const i = base + idx[base + ii];
+      path[depth] = km[i];
+      phase1(depth + 1, togo - 1, k1[i], k2[i], k3[i], (km[i] / 3) | 0, (kd[i] / 32) | 0);
+      if (stop) return;
+    }
+  }
+
+  for (let d1 = 0; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6, dist1O(flip0, twist0, slice0));
+  return { moves: best, nodes: Math.min(spent, nodes) };
 }
 
 // ------------------------------------------------------------------ driver
@@ -504,5 +650,14 @@ function main() {
     writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
   }
 }
+
+
+export const TABLES = T;
+export const COORDS = COORD;
+export const NEXT1A = NEXT1;
+export const NEXT2A = NEXT2;
+export const MOVES2A = MOVES2;
+export const IN_MOVES2A = IN_MOVES2;
+export const PARITY_MOVEA = PARITY_MOVE;
 
 main();
